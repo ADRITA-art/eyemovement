@@ -12,7 +12,13 @@ public class EyeMouse {
     static final long CLICK_MS = 400;     // shortcut: fixed hold time, make it configurable if blinks misfire
     static final double MIN_CUTOFF = 0.3; // Hz: lower = steadier cursor when you look still (but laggier)
     static final double BETA = 0.0015;    // higher = cursor catches up faster during big eye movements
-    static final double DEADZONE = 15;    // px: ignore cursor changes smaller than this (kills micro-jitter)
+    // Fixation lock: the cursor stays perfectly still until the gaze leaves LOCK_RADIUS for BREAK_FRAMES frames in
+    // a row, then follows until it moves less than SETTLE_PX per frame for SETTLE_FRAMES frames, then locks again.
+    static final double LOCK_RADIUS = 50; // px: bigger = steadier, but small adjustments need a bigger head/eye move
+    static final int BREAK_FRAMES = 3;    // frames outside the radius before moving (ignores single spikes)
+    static final double SETTLE_PX = 8;  // px/frame: movement below this counts as "stopped"
+    static final int SETTLE_FRAMES = 4;   // frames of stillness before locking again
+    static final double FOLLOW = 0.2;     // 0..1: share of the remaining distance the cursor covers per frame (lower = slower glide)
     static final int EAR = Calibration.NF; // index of the eye-openness value in a frame
 
     static volatile double[] latest;      // NF features + ear; null when no face
@@ -48,7 +54,9 @@ public class EyeMouse {
 
         Robot robot = new Robot();
         Point start = MouseInfo.getPointerInfo().getLocation();
-        double lastX = start.x, lastY = start.y;
+        double curX = start.x, curY = start.y, prevX = start.x, prevY = start.y;
+        boolean moving = false;
+        int far = 0, still = 0;
         OneEuro fx = new OneEuro(), fy = new OneEuro();
         long closedAt = 0, prev = System.nanoTime();
         boolean clicked = false;
@@ -80,11 +88,21 @@ public class EyeMouse {
             double[] p = cal.map(f);
             double x = fx.filter(Math.min(Math.max(p[0], 0), cal.screenW - 1), dt);
             double y = fy.filter(Math.min(Math.max(p[1], 0), cal.screenH - 1), dt);
-            if (Math.hypot(x - lastX, y - lastY) > DEADZONE) {
-                lastX = x;
-                lastY = y;
-                robot.mouseMove((int) x, (int) y);
+            if (!moving) {
+                far = Math.hypot(x - curX, y - curY) > LOCK_RADIUS ? far + 1 : 0;
+                moving = far >= BREAK_FRAMES;
             }
+            if (moving) {
+                curX += FOLLOW * (x - curX);
+                curY += FOLLOW * (y - curY);
+                robot.mouseMove((int) curX, (int) curY);
+                // lock only once the gaze is still AND the gliding cursor has caught up with it
+                boolean settled = Math.hypot(x - prevX, y - prevY) < SETTLE_PX && Math.hypot(x - curX, y - curY) < 2 * SETTLE_PX;
+                still = settled ? still + 1 : 0;
+                if (still >= SETTLE_FRAMES) { moving = false; still = 0; far = 0; }
+            }
+            prevX = x;
+            prevY = y;
         }
     }
 

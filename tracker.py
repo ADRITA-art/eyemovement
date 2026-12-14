@@ -62,12 +62,16 @@ while cap.isOpened():
         lid += (cy - uy) / (ly - uy + 1e-6) / 2                                 # iris between the lids
         ear += (((ux - lx) ** 2 + (uy - ly) ** 2) ** 0.5) / width / 2           # eye openness
 
-    # Head pose: nose relative to the eye midpoint, in eye-distance units (rotation),
-    # plus raw nose position (translation) and face size (distance to camera).
+    # Head pose from 3D landmarks (MediaPipe z uses the same scale as x): face normal = (eye-to-eye) x (chin-to-forehead).
+    # Unlike a 2D nose offset, this is not thrown off by head tilt (roll) or sliding sideways.
+    Q = lambda i: np.array([lm[i].x * w, lm[i].y * h, lm[i].z * w])
+    normal = np.cross(Q(263) - Q(33), Q(10) - Q(152))
+    if normal[2] < 0:
+        normal = -normal  # keep it pointing one way so the angles stay near 0 instead of wrapping at +-180
+    yaw = float(np.arctan2(normal[0], normal[2]))
+    pitch = float(np.arctan2(normal[1], normal[2]))
     (ax, ay), (bx, by), (nx, ny) = P(33), P(263), P(1)
-    dist = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
-    yaw = (nx - (ax + bx) / 2) / dist
-    pitch = (ny - (ay + by) / 2) / dist
+    dist = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5  # face size = distance to camera
     hist.append((tx, ty, lid, yaw, pitch, nx / w, ny / h, dist / w, ear))
     print(" ".join(f"{v:.5f}" for v in np.median(hist, axis=0)), flush=True)
 

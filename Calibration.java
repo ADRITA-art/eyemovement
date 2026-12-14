@@ -3,12 +3,17 @@ import java.util.*;
 import java.util.List;
 import javax.swing.*;
 
-/** Fullscreen 4x4 calibration. Fits screen x/y as a ridge-regularised linear function of the gaze + head features. */
+/**
+ * Fullscreen 4x4 calibration. Takes one median sample per dot (noise-free inputs, so the fit is not
+ * squeezed toward the centre) and fits screen x/y as a linear function of head pose + eye position.
+ */
 class Calibration {
     static final double[] GRID = {0.06, 0.35, 0.65, 0.94};
-    static final int NF = 8;              // gaze/head features per frame; index NF of a frame is the eye openness (EAR)
-    static final double SPREAD = 1.15;    // >1 overshoots a little so the screen edges and corners are reachable
-    final double[] mean = new double[NF], std = new double[NF];
+    static final int NF = 8;              // values per frame before the EAR; index NF of a frame is the eye openness
+    static final int[] USE = {3, 4, 0, 2}; // yaw, pitch (steady head signals) + iris along eye, iris between lids
+    static final int K = USE.length;
+    static final int KF = K + 3;           // + yaw^2, pitch^2, yaw*pitch: head angle -> flat screen is curved at the edges
+    final double[] mean = new double[K], std = new double[K];
     double[] wx, wy;
     double earThr;                        // below this the eye counts as closed
     int screenW, screenH;
@@ -46,90 +51,62 @@ class Calibration {
         p.repaint();
         Thread.sleep(3500);
 
-        List<double[]> s = new ArrayList<>();   // NF features + EAR + target x, target y
+        List<double[]> rows = new ArrayList<>();   // one median row per dot: NF features + EAR + target x, target y
+        List<Double> ears = new ArrayList<>();
         for (double y : GRID) for (double x : GRID) {
             fx = x; fy = y; msg = "";
             p.repaint();
-            Thread.sleep(900);                  // let the eyes settle on the dot
+            Thread.sleep(900);                  // let head and eyes settle on the dot
             List<double[]> pt = new ArrayList<>();
-            long end = System.currentTimeMillis() + 1200;
+            long end = System.currentTimeMillis() + 1500;
             int last = EyeMouse.frame;
             while (System.currentTimeMillis() < end) {
                 Thread.sleep(5);
                 double[] v = EyeMouse.latest;
                 if (EyeMouse.frame == last || v == null) continue;
                 last = EyeMouse.frame;
-                double[] r = Arrays.copyOf(v, NF + 3);
-                r[NF + 1] = x * screenW;
-                r[NF + 2] = y * screenH;
-                pt.add(r);
+                pt.add(v);
+                ears.add(v[NF]);
             }
-            s.addAll(inliers(pt));
+            if (pt.size() < 8) continue;        // face lost at this dot: skip it
+            double openEar = median(pt.stream().mapToDouble(r -> r[NF]).toArray());
+            pt.removeIf(r -> r[NF] < 0.75 * openEar);   // drop blinks
+            double[] row = new double[NF + 3];
+            for (int j = 0; j <= NF; j++) {
+                final int c = j;
+                row[j] = median(pt.stream().mapToDouble(r -> r[c]).toArray());
+            }
+            row[NF + 1] = x * screenW;
+            row[NF + 2] = y * screenH;
+            rows.add(row);
         }
         f.dispose();
-        if (s.size() < 150) throw new IllegalStateException("Face not detected well enough during calibration (" + s.size() + " samples).");
+        if (rows.size() < 12) throw new IllegalStateException("Face lost at too many dots (" + rows.size() + "/16 usable). Improve lighting and retry.");
 
-        double[] ears = s.stream().mapToDouble(r -> r[NF]).toArray();
-        double medEar = median(ears);
-        earThr = 0.6 * medEar;
-        s.removeIf(r -> r[NF] < 0.75 * medEar);  // drop blinks that happened during calibration
+        earThr = 0.6 * median(ears.stream().mapToDouble(Double::doubleValue).toArray());
 
-        int n = s.size();
-        for (int j = 0; j < NF; j++) {
-            final int c = j;
-            mean[j] = s.stream().mapToDouble(r -> r[c]).average().orElse(0);
-            std[j] = Math.max(1e-9, Math.sqrt(s.stream().mapToDouble(r -> (r[c] - mean[c]) * (r[c] - mean[c])).sum() / n));
+        int n = rows.size();
+        for (int j = 0; j < K; j++) {
+            final int c = USE[j], jj = j;
+            mean[j] = rows.stream().mapToDouble(r -> r[c]).average().orElse(0);
+            std[j] = Math.max(1e-9, Math.sqrt(rows.stream().mapToDouble(r -> (r[c] - mean[jj]) * (r[c] - mean[jj])).sum() / n));
         }
         double[][] a = new double[n][];
         double[] bx = new double[n], by = new double[n];
         for (int i = 0; i < n; i++) {
-            a[i] = features(s.get(i));
-            bx[i] = s.get(i)[NF + 1];
-            by[i] = s.get(i)[NF + 2];
+            a[i] = features(rows.get(i));
+            bx[i] = rows.get(i)[NF + 1];
+            by[i] = rows.get(i)[NF + 2];
         }
         wx = ridge(a, bx);
         wy = ridge(a, by);
-        stretch(wx, a, bx);
-        stretch(wy, a, by);
 
         double se = 0;
         for (int i = 0; i < n; i++) {
-            double[] m = map(s.get(i));
+            double[] m = map(rows.get(i));
             se += Math.pow(m[0] - bx[i], 2) + Math.pow(m[1] - by[i], 2);
         }
-        System.out.printf("Calibrated on %d samples, RMS error %.0f px (on the calibration points; real error is higher), blink threshold %.3f%n",
-                n, Math.sqrt(se / n), earThr);
-    }
-
-    /**
-     * Ridge + noisy inputs squeeze predictions toward the screen centre, so the cursor can't reach the edges.
-     * Scale the non-bias weights so the predicted spread matches the dot spread (times SPREAD).
-     */
-    private static void stretch(double[] w, double[][] a, double[] target) {
-        int n = a.length;
-        double[] pred = new double[n];
-        for (int i = 0; i < n; i++) for (int j = 0; j <= NF; j++) pred[i] += a[i][j] * w[j];
-        double g = SPREAD * sd(target) / Math.max(1e-9, sd(pred));
-        for (int j = 0; j < NF; j++) w[j] *= g;  // features are z-scored, so the bias w[NF] stays the centre
-    }
-
-    private static double sd(double[] v) {
-        double m = Arrays.stream(v).average().orElse(0);
-        return Math.sqrt(Arrays.stream(v).map(x -> (x - m) * (x - m)).sum() / v.length);
-    }
-
-    /** Drops samples whose eye features are far from the point's median (saccades, half-blinks). */
-    private static List<double[]> inliers(List<double[]> pt) {
-        List<double[]> keep = new ArrayList<>(pt);
-        if (pt.size() < 8) return keep;
-        for (int j = 0; j < 3; j++) {           // tx, ty, lid
-            final int c = j;
-            double[] col = pt.stream().mapToDouble(r -> r[c]).toArray();
-            final double med = median(col);
-            final double mad = Math.max(1e-6, 1.4826 * median(Arrays.stream(col).map(v -> Math.abs(v - med)).toArray()));
-            keep.removeIf(r -> Math.abs(r[c] - med) > 3 * mad);
-        }
-        return keep;
+        System.out.printf("Calibrated on %d dots, RMS error %.0f px, blink threshold %.3f%n", n, Math.sqrt(se / n), earThr);
     }
 
     private static double median(double[] a) {
@@ -139,28 +116,31 @@ class Calibration {
     }
 
     private double[] features(double[] v) {
-        double[] z = new double[NF + 1];
-        for (int j = 0; j < NF; j++) z[j] = (v[j] - mean[j]) / std[j];
-        z[NF] = 1;
+        double[] z = new double[KF + 1];
+        for (int j = 0; j < K; j++) z[j] = (v[USE[j]] - mean[j]) / std[j];
+        z[K] = z[0] * z[0];
+        z[K + 1] = z[1] * z[1];
+        z[K + 2] = z[0] * z[1];
+        z[KF] = 1;
         return z;
     }
 
-    /** Screen position {x, y} for one frame's feature vector. */
+    /** Screen position {x, y} for one frame. */
     double[] map(double[] v) {
         double[] z = features(v);
         double x = 0, y = 0;
-        for (int j = 0; j <= NF; j++) { x += z[j] * wx[j]; y += z[j] * wy[j]; }
+        for (int j = 0; j <= KF; j++) { x += z[j] * wx[j]; y += z[j] * wy[j]; }
         return new double[]{x, y};
     }
 
     /** Solves (AtA + lambda*I) w = At b by Gaussian elimination with partial pivoting. */
     private static double[] ridge(double[][] a, double[] b) {
-        int k = NF + 1, n = a.length;
+        int k = KF + 1, n = a.length;
         double[][] m = new double[k][k + 1];
         for (int i = 0; i < k; i++) {
             for (int j = 0; j < k; j++) for (int r = 0; r < n; r++) m[i][j] += a[r][i] * a[r][j];
             for (int r = 0; r < n; r++) m[i][k] += a[r][i] * b[r];
-            m[i][i] += 0.05 * n;               // shrinks weights so a head wobble cannot blow the mapping up
+            if (i < KF) m[i][i] += 0.3;         // small: keeps 8 weights from overfitting 16 dots
         }
         for (int c = 0; c < k; c++) {
             int piv = c;
